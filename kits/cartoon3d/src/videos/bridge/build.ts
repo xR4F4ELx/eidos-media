@@ -488,6 +488,14 @@ const STYLES: Style[] = [
 ];
 const roofMat = (col: string) => lam("roof" + col, () => ({ map: roofHD(col, col === "#8f97a8"), side: THREE.DoubleSide }));
 
+/** Eidos rule: 3D window sills, lintels and door hoods only on houses the camera comes close to. Farther away they are
+ *  a few pixels wide and their ink lines flicker; the painted facade already shows the windows. null = detail everywhere. */
+let detailNear: ((x: number, z: number) => boolean) | null = null;
+export const setDetailFilter = (f: ((x: number, z: number) => boolean) | null) => { detailNear = f; };
+/** filter from a film's camera path: detail only within `radius` m of any lens position */
+export const detailFromCameras = (cams: [number, number, number][], radius = 15) =>
+  (x: number, z: number) => cams.some((c) => Math.hypot(c[0] - x, c[2] - z) < radius);
+
 /** gabled house: front facade (local +z) at width w, depth d, wall height h, ridge along local x (left out if it blocks a shot) */
 export const house = (b: Batch, x: number, z: number, yaw: number, w: number, d: number, h: number, si: number, y = D0) => {
   const across = Math.abs(Math.sin(yaw)) > 0.5, hx = (across ? d : w) / 2 + 0.6, hz = (across ? w : d) / 2 + 0.6;
@@ -509,7 +517,11 @@ export const house = (b: Batch, x: number, z: number, yaw: number, w: number, d:
   b.add(quad(V(hw + o, h - 0.25, -hd - o), V(-hw - o, h - 0.25, -hd - o), V(-hw - o, h + rh, 0), V(hw + o, h + rh, 0), ru, rv), rm, m);
   const cx = hw * 0.45 * (si % 2 ? 1 : -1);
   b.add(boxGeo(V(cx - 0.4, h + rh * 0.3, -hd * 0.35 - 0.4), V(cx + 0.4, h + rh + 1.1, -hd * 0.35 + 0.4), 2), lam("chim", () => ({ map: rep(brick(), 1, 1) })), m);
-  houseDetail(b, m, w, d, h, rh, cx);
+  if (!detailNear || detailNear(x, z)) houseDetail(b, m, w, d, h, rh, cx);
+  else { // keep the chimney cap without the facade relief
+    const cz = -hd * 0.35, top = h + rh + 1.1;
+    ub(b, capM(), m, cx - 0.52, cx + 0.52, top, top + 0.16, cz - 0.52, cz + 0.52);
+  }
 };
 
 // round 4: real 3D relief on every house (was a flat window-textured box): stone plinth, cornice under the eaves,

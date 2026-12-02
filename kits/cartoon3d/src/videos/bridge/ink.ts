@@ -44,6 +44,8 @@ export type InkOptions = {
   farOpacity?: number; // opacity multiplier reached at distFar
   fadeNear?: number; // m: start of the far fade-out
   fadeFar?: number; // m: lines gone
+  minGap?: number; // m: smallest depth gap that gets a line (Eidos: tiny ledges never flicker)
+  minFace?: number; // m: both faces of a crease must be at least this wide on screen, or no crease line
 };
 
 const DEF: Required<InkOptions> = {
@@ -53,6 +55,7 @@ const DEF: Required<InkOptions> = {
   widthNear: 5.1, widthFar: 3.3, distNear: 6, distFar: 90, creaseScale: 0.8, // round 3: creases 0.64 -> 0.8 (building corners)
   depthLo: 0.01, depthHi: 0.03, angleLo: 35, angleHi: 50, concaveGain: 0.7, // depth jumps from 1 %; creases from 35 deg (roof eaves)
   farOpacity: 0.95, fadeNear: 150, fadeFar: 450,
+  minGap: 0.3, minFace: 0.3,
 };
 
 const FS_VERT = /* glsl */ `
@@ -118,6 +121,8 @@ uniform float useMain;
 uniform float pxScale;   // output px per 1080x1920 px
 uniform vec2 fogRange;   // scene fog near / far (m); far <= near = no fog tint
 uniform float fogStart;  // ink stays pure black up to here (m), then tints toward the fog colour
+uniform float minGap;
+uniform float minFace;
 varying vec2 vUv;
 
 // pixel steps along x, y and both diagonals, and their length in px
@@ -129,11 +134,19 @@ const float SLEN[4] = float[4](1.0, 1.0, 1.41421, 1.41421);
 float dist(sampler2D t, vec2 uv) { return -perspectiveDepthToViewZ(textureLod(t, uv, 0.0).x, cNear, cFar); }
 vec3 viewPos(vec2 uv, float d) { vec2 n = uv * 2.0 - 1.0; return vec3(n.x * d / p00, n.y * d / p11, -d); }
 
-// crease strength between this pixel (n0, P0) and a neighbour
-float crease(vec3 n0, vec3 P0, float zc, vec2 uq, float zq) {
+// crease strength between this pixel (n0, P0) and a neighbour at offset o (uv) along unit pixel step du (uv per px).
+// Small-feature filter: both faces must continue for minFace metres on screen (L px), or the crease belongs to a
+// ledge / sill / trim a few pixels wide whose line would flicker on and off as the camera moves.
+float crease(vec3 n0, vec3 P0, float zc, vec2 uq, float zq, vec2 du, float L) {
   vec4 nq = textureLod(tNormal, uq, 0.0);
   if (nq.a < 0.5 || abs(zq - zc) > zc * depthLo) return 0.0;       // sky / depth jump: not a crease
   float k = 1.0 - smoothstep(cosHi, cosLo, dot(n0, nq.xyz));
+  if (k <= 0.0) return 0.0;
+  if (L > 1.0) {
+    vec4 nf = textureLod(tNormal, uq + du * L, 0.0);                  // far side keeps the neighbour's normal?
+    vec4 nb = textureLod(tNormal, uq - du * L, 0.0);                  // our side keeps our normal?
+    if (nf.a < 0.5 || dot(nf.xyz, nq.xyz) < 0.97 || (nb.a > 0.5 && dot(nb.xyz, n0) < 0.97)) return 0.0;
+  }
   if (dot(viewPos(uq, zq) - P0, n0) > 0.0) k *= concaveGain;        // neighbour in front of our tangent plane: concave
   return k;
 }
@@ -160,6 +173,7 @@ void main() {
   vec3 n0 = nc.xyz;
   vec3 P0 = viewPos(vUv, zc);
   float eD = 0.0, eN = 0.0;
+  float L = min(24.0, minFace * p11 / (2.0 * texel.y * zc));   // minFace metres in px at this depth
   for (int a = 0; a < 4; a++) {
     for (int r = 1; r <= RMAX; r++) {
       vec2 o = STEP[a] * texel * float(r);
@@ -170,9 +184,10 @@ void main() {
       float z1 = dist(tDepth, vUv - o), z2 = dist(tDepth, vUv + o);
       // depth jump: this pixel is in front of its neighbours (2nd difference of 1/z < 0; exactly 0 on planes)
       float s = (1.0 / z1 + 1.0 / z2 - 2.0 * Wc) / Wc;
-      eD = max(eD, smoothstep(depthLo, depthHi, -s) * cw);
+      float gap = max(z1, z2) - zc;                  // metres behind this edge: small = a ledge, not a silhouette
+      eD = max(eD, smoothstep(depthLo, depthHi, -s) * smoothstep(minGap * 0.6, minGap, gap) * cw);
       // crease: normal turns towards a neighbour at the same depth
-      if (ch > 0.0) eN = max(eN, max(crease(n0, P0, zc, vUv - o, z1), crease(n0, P0, zc, vUv + o, z2)) * ch);
+      if (ch > 0.0) eN = max(eN, max(crease(n0, P0, zc, vUv - o, z1, -STEP[a] * texel, L), crease(n0, P0, zc, vUv + o, z2, STEP[a] * texel, L)) * ch);
     }
   }
 
@@ -283,7 +298,7 @@ export class InkPass extends Pass {
       creaseScale: { value: o.creaseScale }, depthLo: { value: o.depthLo }, depthHi: { value: o.depthHi },
       cosLo: { value: Math.cos((o.angleLo * Math.PI) / 180) }, cosHi: { value: Math.cos((o.angleHi * Math.PI) / 180) },
       concaveGain: { value: o.concaveGain }, farOpacity: { value: o.farOpacity },
-      fadeNear: { value: o.fadeNear }, fadeFar: { value: o.fadeFar }, strength: { value: o.strength }, useMain: { value: 0 }, pxScale: { value: 1 }, fogRange: { value: new THREE.Vector2(0, 0) }, fogStart: { value: 60 },
+      fadeNear: { value: o.fadeNear }, fadeFar: { value: o.fadeFar }, strength: { value: o.strength }, useMain: { value: 0 }, pxScale: { value: 1 }, fogRange: { value: new THREE.Vector2(0, 0) }, fogStart: { value: 60 }, minGap: { value: o.minGap }, minFace: { value: o.minFace },
     });
     this.compMat = fs(COMP_FRAG, {
       inputBuffer: { value: null }, tMask: { value: this.maskRT.texture }, tNormal: { value: this.rt.texture },
